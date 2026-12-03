@@ -9,7 +9,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -33,9 +32,10 @@ public final class ReelMonitorService extends AccessibilityService {
     private static final int TEXT = Color.rgb(37, 47, 49);
     private static final int MUTED = Color.rgb(108, 119, 117);
     private static final int SAGE = Color.rgb(76, 125, 106);
-    private static final long SCROLL_SETTLE_MS = 420L;
+    private static final long SCROLL_SETTLE_MS = 500L;
     private static final long REEL_EXIT_CONFIRM_MS = 700L;
-    private static final long UNKNOWN_PAGER_SCROLL_COOLDOWN_MS = 900L;
+    private static final float PAGE_ADVANCE_DISTANCE_RATIO = 0.70f;
+    private static final float FULL_PAGE_DISTANCE_RATIO = 0.85f;
     private static final int MAX_SCAN_NODES = 700;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -50,7 +50,8 @@ public final class ReelMonitorService extends AccessibilityService {
     private boolean pendingPageIndexValid;
     private int pendingPageIndex = -1;
     private int lastCommittedPageIndex = -1;
-    private long lastFallbackScrollCountAt = Long.MIN_VALUE;
+    private long pendingPagerTravel;
+    private int lastPagerScrollY = -1;
     private String latestReelSignature = "";
     private String lastCountedReelSignature = "";
 
@@ -80,15 +81,18 @@ public final class ReelMonitorService extends AccessibilityService {
             boolean identityChanged = !screen.identity.isEmpty()
                     && !lastCountedReelSignature.isEmpty()
                     && !screen.identity.equals(lastCountedReelSignature);
-            boolean unknownPagerAdvance = !hadIndex && !identityChanged;
-            long now = SystemClock.uptimeMillis();
-            boolean fallbackReady = lastFallbackScrollCountAt == Long.MIN_VALUE
-                    || now - lastFallbackScrollCountAt >= UNKNOWN_PAGER_SCROLL_COOLDOWN_MS;
+            long screenHeight = getResources().getDisplayMetrics().heightPixels;
+            long travelled = Math.abs(pendingPagerTravel);
+            // RecyclerView item indexes can change during a partial drag; require page-sized travel.
+            boolean confirmedPageChange = travelled >= screenHeight * PAGE_ADVANCE_DISTANCE_RATIO
+                    && (pageChanged || identityChanged);
+            boolean fullPageAdvance = travelled >= screenHeight * FULL_PAGE_DISTANCE_RATIO;
 
-            if (hadIndex) lastCommittedPageIndex = destination;
-            if (!screen.identity.isEmpty()) lastCountedReelSignature = screen.identity;
-            if (pageChanged || identityChanged || (unknownPagerAdvance && fallbackReady)) {
-                if (unknownPagerAdvance) lastFallbackScrollCountAt = now;
+            if (confirmedPageChange || fullPageAdvance) {
+                if (hadIndex) lastCommittedPageIndex = destination;
+                if (!screen.identity.isEmpty()) lastCountedReelSignature = screen.identity;
+                pendingPagerTravel = 0;
+                lastPagerScrollY = -1;
                 recordReels(1);
             }
         }
@@ -222,6 +226,13 @@ public final class ReelMonitorService extends AccessibilityService {
             pendingPageIndexValid = true;
             pendingPageIndex = index;
         }
+
+        int deltaY = Build.VERSION.SDK_INT >= 28 ? event.getScrollDeltaY() : 0;
+        int scrollY = event.getScrollY();
+        if (deltaY == 0 && lastPagerScrollY >= 0) deltaY = scrollY - lastPagerScrollY;
+        lastPagerScrollY = scrollY;
+        pendingPagerTravel += deltaY;
+
         handler.removeCallbacks(commitScroll);
         handler.postDelayed(commitScroll, SCROLL_SETTLE_MS);
     }
@@ -651,7 +662,8 @@ public final class ReelMonitorService extends AccessibilityService {
         pendingPageIndexValid = false;
         pendingPageIndex = -1;
         lastCommittedPageIndex = -1;
-        lastFallbackScrollCountAt = Long.MIN_VALUE;
+        pendingPagerTravel = 0;
+        lastPagerScrollY = -1;
         latestReelSignature = "";
         lastCountedReelSignature = "";
         stopScheduleCheck();
@@ -664,7 +676,8 @@ public final class ReelMonitorService extends AccessibilityService {
         pendingPageIndexValid = false;
         pendingPageIndex = -1;
         lastCommittedPageIndex = -1;
-        lastFallbackScrollCountAt = Long.MIN_VALUE;
+        pendingPagerTravel = 0;
+        lastPagerScrollY = -1;
         lastCountedReelSignature = "";
     }
 
