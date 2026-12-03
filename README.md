@@ -19,7 +19,7 @@ The included GitHub Actions workflow builds the debug APK on pushes to `main` an
 
 The source repository keeps build artifacts out of Git; the APK is available from the GitHub Actions artifact produced by the workflow.
 
-On the phone, open Reelio, tap **Enable access**, and turn on the Reelio accessibility service in Android Settings. Android requires the user to enable an accessibility service explicitly before it can observe UI events or draw an accessibility overlay. The service reads accessibility labels and page indexes locally to recognize the Reels viewer and page changes; it does not upload screen text or screenshots.
+On the phone, open Reelio and tap **Set up access**. For APK installs on Android 13 or newer, first open **Settings > Apps > Reelio > ⋮ > Allow restricted settings**, confirm, then return to Reelio and enable Reelio under **Accessibility > Downloaded apps**. Android requires this one-app approval before a sideloaded app can use Accessibility; the permission cannot be pre-granted by the APK. Apps installed through Google Play may follow a different trust flow. Reelio needs Accessibility to read screen labels and page indexes locally, count Reels, and apply the blocker; it does not upload screen text or screenshots.
 
 ## How counting works
 

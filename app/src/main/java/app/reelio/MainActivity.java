@@ -1,6 +1,7 @@
 package app.reelio;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.TimePickerDialog;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -8,7 +9,9 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -272,6 +275,34 @@ public final class MainActivity extends Activity {
     }
 
     private void openAccessibilitySettings() {
+        if (!isServiceEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Android needs one extra step")
+                    .setMessage("Because Reelio was installed from an APK, Android blocks Accessibility at first.\n\n"
+                            + "1. Tap Open app info.\n"
+                            + "2. Tap ⋮ > Allow restricted settings and confirm.\n"
+                            + "3. Return to Reelio and tap Set up access again.\n"
+                            + "4. Choose Reelio under Downloaded apps and switch it on.\n\n"
+                            + "Reelio reads Instagram's screen on this phone to count and pause Reels. It does not collect screen content.")
+                    .setPositiveButton("Open app info", (dialog, which) -> openAppInfo())
+                    .setNegativeButton("Accessibility settings", (dialog, which) -> launchAccessibilitySettings())
+                    .show();
+            return;
+        }
+        launchAccessibilitySettings();
+    }
+
+    private void openAppInfo() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception ignored) {
+            startActivity(new Intent(Settings.ACTION_SETTINGS));
+        }
+    }
+
+    private void launchAccessibilitySettings() {
         try {
             startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
         } catch (Exception ignored) {
@@ -293,10 +324,13 @@ public final class MainActivity extends Activity {
         boolean enabled = isServiceEnabled();
         protectionStatus.setText(enabled
                 ? "Counting and blocking on this phone"
-                : "Enable access to count and block Reels");
+                : Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                        ? "Allow Android's restricted settings to continue"
+                        : "Enable access to count and block Reels");
         protectionStatus.setTextColor(enabled ? SAGE : MUTED);
         serviceDot.setTextColor(enabled ? SAGE : AMBER);
-        serviceButton.setText(enabled ? "Manage accessibility access" : "Enable access");
+        serviceButton.setText(enabled ? "Manage accessibility access"
+                : Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ? "Set up access" : "Enable access");
 
         boolean scheduleEnabled = PreferenceStore.scheduleEnabled(this);
         boolean scheduleActive = PreferenceStore.isScheduledNow(this);
