@@ -5,7 +5,7 @@ Reelio is a free Android focus app built around a Reels counter and blocking con
 ## What it does
 
 - Counts the Reel viewer when it opens, then counts settled page changes rather than every accessibility callback.
-- Shows the supplied Reelio cat beside the count in the app and in a small badge over Instagram Reels.
+- Shows the supplied Reelio cat beside the count in the app and in a compact translucent badge over Instagram Reels.
 - Resets today's count at local midnight and lets you set a daily limit.
 - Lets you set a repeating quiet-hours window, including windows that cross midnight.
 - Places a full-screen block over the Reels viewer during quiet hours or after you reach the limit.

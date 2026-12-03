@@ -509,7 +509,7 @@ public final class ReelMonitorService extends AccessibilityService {
         if (windowManager == null || isAttached(blockOverlay)) return;
 
         if (counterOverlay == null) createCounterOverlay();
-        String badgeText = count == 1 ? "1 reel today" : count + " reels today";
+        String badgeText = Integer.toString(count);
         if (!TextUtils.equals(counterValue.getText(), badgeText)) counterValue.setText(badgeText);
         String badgeDescription = "Reelio. " + count + " Reels watched today.";
         if (!TextUtils.equals(counterOverlay.getContentDescription(), badgeDescription)) {
@@ -519,7 +519,7 @@ public final class ReelMonitorService extends AccessibilityService {
 
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
-                dp(48),
+                dp(34),
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -540,19 +540,19 @@ public final class ReelMonitorService extends AccessibilityService {
         LinearLayout badge = new LinearLayout(this);
         badge.setOrientation(LinearLayout.HORIZONTAL);
         badge.setGravity(Gravity.CENTER_VERTICAL);
-        badge.setPadding(dp(7), dp(5), dp(14), dp(5));
-        badge.setBackground(round(Color.rgb(255, 255, 255), dp(26)));
-        badge.setElevation(dp(4));
+        badge.setPadding(dp(4), dp(3), dp(8), dp(3));
+        badge.setBackground(round(Color.argb(178, 18, 24, 25), dp(18)));
+        badge.setElevation(dp(2));
         badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
 
         ImageView pet = new ImageView(this);
         pet.setImageResource(R.drawable.reelio_pet);
         pet.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        badge.addView(pet, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        badge.addView(pet, new LinearLayout.LayoutParams(dp(26), dp(26)));
 
-        counterValue = text("0 reels today", 13, TEXT, true);
+        counterValue = text("0", 12, Color.WHITE, true);
         LinearLayout.LayoutParams valueParams = new LinearLayout.LayoutParams(-2, -2);
-        valueParams.leftMargin = dp(6);
+        valueParams.leftMargin = dp(3);
         badge.addView(counterValue, valueParams);
         counterOverlay = badge;
     }
