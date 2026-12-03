@@ -39,11 +39,24 @@ jobs:
       - name: Cache Reelio debug signing key
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: reelio-debug-signing-key-v1
+          path: app/debug.keystore
+          key: reelio-debug-signing-key-v2
+
+      - name: Create signing key if missing
+        run: |
+          if [ ! -f app/debug.keystore ]; then
+            keytool -genkeypair -noprompt -storetype JKS \
+              -keystore app/debug.keystore \
+              -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Reelio Debug,O=Reelio,C=US"
+          fi
 
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon
+
+      - name: Verify debug APK signature
+        run: "$ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose --print-certs app/build/outputs/apk/debug/app-debug.apk"
 
       - name: Save APK artifact
         uses: actions/upload-artifact@v4
