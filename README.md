@@ -4,10 +4,10 @@ Reelio is a free Android focus app built around a Reels counter and blocking con
 
 ## What it does
 
-- Counts likely Instagram Reels as you open the Reels viewer and move through it.
-- Shows a small live count badge over the Reels viewer.
-- Shows today's count, a daily limit, and a simple within-limit streak.
-- Lets you set a daily limit and a repeating quiet-hours window, including windows that cross midnight.
+- Counts the Reel viewer when it opens, then counts settled page changes rather than every accessibility callback.
+- Shows the supplied Reelio cat beside the count in the app and in a small badge over Instagram Reels.
+- Resets today's count at local midnight and lets you set a daily limit.
+- Lets you set a repeating quiet-hours window, including windows that cross midnight.
 - Places a full-screen block over the Reels viewer during quiet hours or after you reach the limit.
 - Stores settings and counts on the device. The app has no network permission, account, ads, or paid tier.
 
@@ -19,19 +19,19 @@ The included GitHub Actions workflow builds the debug APK on pushes to `main` an
 
 The source repository keeps build artifacts out of Git; the APK is available from the GitHub Actions artifact produced by the workflow.
 
-On the phone, open Reelio, tap **Enable protection**, and turn on the Reelio accessibility service in Android Settings. Android requires the user to enable an accessibility service explicitly before it can observe UI events or draw an accessibility overlay. The service reads the active window only to decide whether Instagram's Reels viewer is open; it does not upload screen text or screenshots.
+On the phone, open Reelio, tap **Enable access**, and turn on the Reelio accessibility service in Android Settings. Android requires the user to enable an accessibility service explicitly before it can observe UI events or draw an accessibility overlay. The service reads accessibility labels and page indexes locally to recognize the Reels viewer and page changes; it does not upload screen text or screenshots.
 
 ## How counting works
 
-Instagram does not provide a public API for counting viewed Reels. Reelio watches accessibility events and looks for Reels viewer identifiers or a combination of Reels labels and playback controls. It counts the first detected Reel and subsequent scroll events, with a short debounce to avoid counting duplicate events from one swipe.
+Instagram does not provide a public API for counting viewed Reels. Reelio watches accessibility events and looks for Reels viewer identifiers or a combination of Reels labels and playback controls. It counts the first detected Reel once. Later scroll callbacks are settled together; when Instagram exposes the visible page index, Reelio counts only a change in that index. When no index is exposed, a cooldown suppresses duplicate callbacks. The pet badge stays attached while the viewer remains open, and a short exit grace period keeps the blocker from blinking when Instagram briefly exposes an incomplete accessibility tree.
 
-This is a heuristic. Instagram can change its accessibility tree between releases, and some app versions or custom accessibility settings may prevent Reelio from recognizing the viewer or every swipe. Check the counter against your own Instagram version before relying on it. If Instagram changes its UI, the detection rules in `ReelMonitorService.java` may need an update.
+This is still a heuristic. Instagram can change its accessibility tree between releases, and some app versions may hide page indexes. In that fallback case, very fast swipes can be undercounted. Check the counter with your Instagram version; if its interface changes, the detection rules in `ReelMonitorService.java` may need an update.
 
-Blocking applies to the Reels viewer. Instagram's other screens remain available. The accessibility service must stay enabled for live counting and blocking to work.
+When a block is active, Reelio covers the Reels viewer with a pause screen and a button to leave Instagram. The accessibility service must stay enabled for live counting and blocking to work.
 
 ## Current scope
 
-The supplied APK's static strings and route names point to other features such as stats pages, daily and weekly summaries, a counter widget, friend/battle flows, Shorts blocking, and NFC challenges. Those names are clues from compiled metadata, not proof of exact behavior. This first project implements the counter, daily limit, quiet hours, and streak only; it does not include social, widget, NFC, Shorts, or subscription functionality.
+Static strings and route names in the supplied APK point to other features such as stats pages, summaries, a counter widget, friend flows, Shorts blocking, and NFC challenges. Those names are clues from compiled metadata, not proof of exact behavior. This project focuses on the Reel counter, daily limit, quiet hours, and local pet badge; it does not include social, widget, NFC, Shorts, or subscription features.
 
 ## Platform references
 

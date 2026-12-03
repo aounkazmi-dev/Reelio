@@ -5,50 +5,136 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayDeque;
 import java.util.Locale;
 
-/** Counts likely Reels feed scrolls and applies the local schedule/limit. */
+/** Counts Reel page changes and applies the local schedule and limit. */
 public final class ReelMonitorService extends AccessibilityService {
-    private static final int ACCENT = Color.rgb(103, 230, 177);
-    private static final int TEXT = Color.rgb(238, 246, 243);
-    private static final int MUTED = Color.rgb(167, 185, 180);
-    private static final int CARD = Color.rgb(22, 31, 41);
-    private static final long COUNT_DEBOUNCE_MS = 650L;
+    private static final int BG = Color.rgb(246, 244, 239);
+    private static final int SURFACE = Color.rgb(255, 255, 255);
+    private static final int TEXT = Color.rgb(37, 47, 49);
+    private static final int MUTED = Color.rgb(108, 119, 117);
+    private static final int SAGE = Color.rgb(76, 125, 106);
+    private static final long SCROLL_SETTLE_MS = 450L;
+    private static final long UNKNOWN_SCROLL_COOLDOWN_MS = 1800L;
+    private static final long REEL_EXIT_GRACE_MS = 1100L;
+    private static final int MAX_INDEX_JUMP = 4;
 
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
-    private View blockOverlay;
-    private TextView counterOverlay;
+    private View counterOverlay;
+    private TextView counterValue;
     private TextView blockTitle;
     private TextView blockMessage;
-    private long lastCountAt;
+    private View blockOverlay;
     private boolean wasOnReelsScreen;
     private boolean scheduleCheckRunning;
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean pendingPageIndexValid;
+    private int pendingPageIndex = -1;
+    private int lastCommittedPageIndex = -1;
+    private long lastUnknownScrollCountAt = Long.MIN_VALUE;
+    private String latestReelSignature = "";
+    private String lastCountedReelSignature = "";
+
+    private final Runnable commitScroll = new Runnable() {
+        @Override public void run() {
+            boolean hadIndex = pendingPageIndexValid;
+            int destination = pendingPageIndex;
+            pendingPageIndexValid = false;
+            pendingPageIndex = -1;
+
+            if (!wasOnReelsScreen || PreferenceStore.isBlockingNow(ReelMonitorService.this)) {
+                updateOverlay();
+                return;
+            }
+
+            if (hadIndex) {
+                String signature = latestReelSignature;
+                if (lastCommittedPageIndex < 0) {
+                    lastCommittedPageIndex = destination;
+                    if (!signature.isEmpty() && signature.equals(lastCountedReelSignature)) return;
+                    lastCountedReelSignature = signature;
+                    recordReels(1);
+                    return;
+                }
+                int difference = Math.abs(destination - lastCommittedPageIndex);
+                if (difference == 0) {
+                    if (!signature.isEmpty() && !signature.equals(lastCountedReelSignature)) {
+                        lastCountedReelSignature = signature;
+                        recordReels(1);
+                    }
+                    return;
+                }
+                lastCommittedPageIndex = destination;
+                lastCountedReelSignature = signature;
+                recordReels(Math.min(MAX_INDEX_JUMP, difference));
+                return;
+            }
+
+            String signature = latestReelSignature;
+            if (!signature.isEmpty()) {
+                if (signature.equals(lastCountedReelSignature)) return;
+                lastCountedReelSignature = signature;
+                lastUnknownScrollCountAt = SystemClock.uptimeMillis();
+                recordReels(1);
+                return;
+            }
+
+            long now = SystemClock.uptimeMillis();
+            if (lastUnknownScrollCountAt == Long.MIN_VALUE
+                    || now - lastUnknownScrollCountAt >= UNKNOWN_SCROLL_COOLDOWN_MS) {
+                lastUnknownScrollCountAt = now;
+                recordReels(1);
+            }
+        }
+    };
+
+    private final Runnable finishReelExit = new Runnable() {
+        @Override public void run() {
+            if (!wasOnReelsScreen) return;
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null) {
+                CharSequence rootPackage = root.getPackageName();
+                if (rootPackage != null && getPackageName().contentEquals(rootPackage)) {
+                    root.recycle();
+                    handler.postDelayed(this, REEL_EXIT_GRACE_MS);
+                    updateOverlay();
+                    return;
+                }
+                if (isLikelyReelsScreen(root)) {
+                    handler.postDelayed(this, REEL_EXIT_GRACE_MS);
+                    updateOverlay();
+                    return;
+                }
+            }
+            clearReelState();
+        }
+    };
+
     private final Runnable scheduleCheck = new Runnable() {
         @Override public void run() {
             if (!wasOnReelsScreen) {
                 scheduleCheckRunning = false;
                 return;
             }
-            String reason = PreferenceStore.blockReason(ReelMonitorService.this);
-            if (reason.isEmpty()) {
-                hideBlockOverlay();
-                showCounterOverlay(PreferenceStore.todayCount(ReelMonitorService.this));
-            }
-            else showBlockOverlay(reason);
-            handler.postDelayed(this, 1200L);
+            updateOverlay();
+            handler.postDelayed(this, 900L);
         }
     };
 
@@ -63,12 +149,15 @@ public final class ReelMonitorService extends AccessibilityService {
         if (event == null) return;
         CharSequence packageName = event.getPackageName();
         if (packageName == null) return;
+
+        if (getPackageName().contentEquals(packageName)) {
+            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                clearReelState();
+            }
+            return;
+        }
         if (!PreferenceStore.INSTAGRAM_PACKAGE.contentEquals(packageName)) {
-            if (getPackageName().contentEquals(packageName)) return;
-            wasOnReelsScreen = false;
-            stopScheduleCheck();
-            hideBlockOverlay();
-            hideCounterOverlay();
+            clearReelState();
             return;
         }
 
@@ -79,100 +168,271 @@ public final class ReelMonitorService extends AccessibilityService {
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) {
-            if (wasOnReelsScreen && PreferenceStore.isBlockingNow(this)) {
-                showBlockOverlay(PreferenceStore.blockReason(this));
-            } else if (wasOnReelsScreen) {
-                showCounterOverlay(PreferenceStore.todayCount(this));
-            } else if (!wasOnReelsScreen) {
-                hideBlockOverlay();
-                hideCounterOverlay();
-            }
+            if (wasOnReelsScreen) updateOverlay();
             return;
         }
 
         boolean wasPreviouslyOnReels = wasOnReelsScreen;
-        boolean reelsScreen = isLikelyReelsScreen(root);
-        wasOnReelsScreen = reelsScreen;
-        if (reelsScreen) startScheduleCheck();
-        else stopScheduleCheck();
+        boolean detectedReels = isLikelyReelsScreen(root);
+        if (detectedReels) {
+            handler.removeCallbacks(finishReelExit);
+            wasOnReelsScreen = true;
+            if (!scheduleCheckRunning) {
+                scheduleCheckRunning = true;
+                handler.postDelayed(scheduleCheck, 500L);
+            }
+        } else if (wasOnReelsScreen) {
+            // Instagram briefly reports an incomplete tree while a Reel is moving. Keep the
+            // current overlay in place until the non-Reels screen remains stable.
+            handler.removeCallbacks(finishReelExit);
+            handler.postDelayed(finishReelExit, REEL_EXIT_GRACE_MS);
+        }
 
-        if (reelsScreen && PreferenceStore.isBlockingNow(this)) {
-            showBlockOverlay(PreferenceStore.blockReason(this));
+        if (wasOnReelsScreen) updateOverlay();
+
+        if (!wasPreviouslyOnReels && detectedReels) {
+            resetScrollTracking();
+            lastCommittedPageIndex = pageIndex(event);
+            lastCountedReelSignature = latestReelSignature;
+            if (!PreferenceStore.isBlockingNow(this)) recordReels(1);
             return;
         }
-        hideBlockOverlay();
-        if (reelsScreen) showCounterOverlay(PreferenceStore.todayCount(this));
-        else hideCounterOverlay();
 
-        long now = System.currentTimeMillis();
-        boolean openedReels = reelsScreen && !wasPreviouslyOnReels;
-        // First detected viewer entry counts once. Subsequent reels are counted on a vertical
-        // scroll event, while the debounce suppresses duplicate callbacks.
-        boolean advancedReel = reelsScreen && type == AccessibilityEvent.TYPE_VIEW_SCROLLED;
-        boolean shouldCountEntry = openedReels && now - lastCountAt >= 250L;
-        boolean shouldCountScroll = advancedReel && now - lastCountAt >= COUNT_DEBOUNCE_MS;
-        if (shouldCountEntry || shouldCountScroll) {
-            lastCountAt = now;
-            int count = PreferenceStore.recordReel(this);
-            showCounterOverlay(count);
-            if (count >= PreferenceStore.dailyLimit(this)) {
-                showBlockOverlay("daily_limit");
-            }
+        if (wasPreviouslyOnReels && wasOnReelsScreen
+                && type == AccessibilityEvent.TYPE_VIEW_SCROLLED
+                && isVerticalReelScroll(event)
+                && !PreferenceStore.isBlockingNow(this)) {
+            queueScrollAdvance(event);
+        }
+    }
+
+    private void queueScrollAdvance(AccessibilityEvent event) {
+        int index = pageIndex(event);
+        if (index >= 0) {
+            pendingPageIndexValid = true;
+            pendingPageIndex = index;
+        }
+        handler.removeCallbacks(commitScroll);
+        handler.postDelayed(commitScroll, SCROLL_SETTLE_MS);
+    }
+
+    private int pageIndex(AccessibilityEvent event) {
+        int count = event.getItemCount();
+        int to = event.getToIndex();
+        if (count <= 0 || to < 0 || to >= count) return -1;
+        return to;
+    }
+
+    private boolean isVerticalReelScroll(AccessibilityEvent event) {
+        if (isCommentScrollSource(event)) return false;
+        if (Build.VERSION.SDK_INT >= 28) {
+            int dx = event.getScrollDeltaX();
+            int dy = event.getScrollDeltaY();
+            if (dx != 0 || dy != 0) return dy != 0 && Math.abs(dy) >= Math.abs(dx);
+        }
+
+        int from = event.getFromIndex();
+        int to = event.getToIndex();
+        if (from >= 0 && to >= 0) return from != to;
+
+        String eventClass = safe(event.getClassName());
+        if (eventClass.contains("viewpager")) return true;
+
+        AccessibilityNodeInfo source = event.getSource();
+        if (source == null) return false;
+        try {
+            String id = safe(source.getViewIdResourceName());
+            String className = safe(source.getClassName());
+            return isReelContainerId(id) || className.contains("viewpager");
+        } finally {
+            source.recycle();
+        }
+    }
+
+    private boolean isCommentScrollSource(AccessibilityEvent event) {
+        AccessibilityNodeInfo source = event.getSource();
+        if (source == null) return false;
+        try {
+            String id = safe(source.getViewIdResourceName());
+            String description = safe(source.getContentDescription());
+            return id.contains("comment") || id.contains("reply")
+                    || description.contains("comment list") || description.contains("replies");
+        } finally {
+            source.recycle();
         }
     }
 
     /**
-     * Instagram's accessibility tree changes between releases. Use view IDs when they expose a
-     * Reels/Clips container, then fall back to a combination of Reels copy and playback controls.
+     * Prefer Instagram's explicit viewer IDs. The label-based fallback requires several Reels
+     * controls together so the ordinary home feed is less likely to be mistaken for the player.
      */
     private boolean isLikelyReelsScreen(AccessibilityNodeInfo root) {
         ArrayDeque<AccessibilityNodeInfo> pending = new ArrayDeque<>();
         pending.add(root);
-        boolean reelId = false;
         boolean reelLabel = false;
         boolean like = false;
         boolean comment = false;
         boolean share = false;
-        boolean video = false;
+        boolean audio = false;
         int inspected = 0;
+        boolean reelId = false;
+        StringBuilder signature = new StringBuilder();
+        int signatureValues = 0;
 
-        while (!pending.isEmpty() && inspected < 700) {
+        while (!pending.isEmpty() && inspected < 420) {
             AccessibilityNodeInfo node = pending.removeFirst();
             inspected++;
 
             String id = safe(node.getViewIdResourceName());
             String text = safe(node.getText());
             String description = safe(node.getContentDescription());
-            String combined = (id + " " + text + " " + description).toLowerCase(Locale.ROOT);
+            String combined = id + " " + text + " " + description;
+            if (isReelContainerId(id)) reelId = true;
 
-            if (id.contains("reel_viewer") || id.contains("reel_container")
-                    || id.contains("reel_pager") || id.contains("reel_item")
-                    || id.contains("clips_viewer") || id.contains("clips_container")) {
-                reelId = true;
-            }
             if (combined.contains("reel by") || combined.contains("reels viewer")
-                    || combined.contains("reels feed") || combined.contains("reel, ")) {
-                reelLabel = true;
-            }
+                    || combined.contains("reels feed") || combined.contains("original audio")
+                    || combined.contains("original sound")) reelLabel = true;
             if (combined.contains("like")) like = true;
             if (combined.contains("comment")) comment = true;
             if (combined.contains("share") || combined.contains("send")) share = true;
-            if (combined.contains("video") || combined.contains("audio")
-                    || combined.contains("original sound")) video = true;
+            if (combined.contains("audio") || combined.contains("sound")) audio = true;
+            String candidate = signatureText(id, text, description);
+            if (!candidate.isEmpty() && signatureValues < 8
+                    && signature.indexOf("|" + candidate + "|") < 0) {
+                signature.append('|').append(candidate).append('|');
+                signatureValues++;
+            }
 
-            for (int i = 0; i < node.getChildCount() && inspected + pending.size() < 700; i++) {
+            for (int i = 0; i < node.getChildCount() && inspected + pending.size() < 420; i++) {
                 AccessibilityNodeInfo child = node.getChild(i);
                 if (child != null) pending.addLast(child);
             }
             node.recycle();
         }
-
         while (!pending.isEmpty()) pending.removeFirst().recycle();
-        return reelId || (reelLabel && (like || comment || share || video));
+
+        boolean detected = reelId || (reelLabel && like && comment && share)
+                || (audio && like && comment && share && reelLabel);
+        if (detected) latestReelSignature = signature.toString();
+        return detected;
+    }
+
+    private String signatureText(String id, String text, String description) {
+        String[] candidates = { text, description };
+        for (String value : candidates) {
+            if (value.length() < 4 || value.length() > 120) continue;
+            if (value.matches("[0-9.,]+[km]?")) continue;
+            if (value.contains("like") || value.contains("comment") || value.contains("share")
+                    || value.contains("send") || value.contains("follow")
+                    || value.contains("pause") || value.contains("play")
+                    || value.equals("home") || value.equals("search") || value.equals("profile")) {
+                continue;
+            }
+            if (id.contains("caption") || id.contains("username") || id.contains("audio")
+                    || value.startsWith("@") || value.contains("reel by")
+                    || value.contains("original audio") || value.contains("original sound")) {
+                return id + ":" + value;
+            }
+        }
+        return "";
+    }
+
+    private boolean isReelContainerId(String id) {
+        return id.contains("reel_viewer") || id.contains("reels_viewer")
+                || id.contains("reel_container") || id.contains("reels_container")
+                || id.contains("reel_pager") || id.contains("reels_pager")
+                || id.contains("reel_item") || id.contains("clips_viewer")
+                || id.contains("clips_container") || id.contains("reels_recycler");
     }
 
     private String safe(CharSequence value) {
         return value == null ? "" : value.toString().toLowerCase(Locale.ROOT);
+    }
+
+    private void recordReels(int amount) {
+        int latest = PreferenceStore.todayCount(this);
+        for (int i = 0; i < amount; i++) {
+            if (PreferenceStore.isBlockingNow(this)) break;
+            latest = PreferenceStore.recordReel(this);
+            if (latest >= PreferenceStore.dailyLimit(this)) {
+                showBlockOverlay("daily_limit");
+                return;
+            }
+        }
+        showCounterOverlay(latest);
+    }
+
+    private void updateOverlay() {
+        if (!wasOnReelsScreen) return;
+        String reason = PreferenceStore.blockReason(this);
+        if (reason.isEmpty()) {
+            hideBlockOverlay();
+            showCounterOverlay(PreferenceStore.todayCount(this));
+        } else {
+            showBlockOverlay(reason);
+        }
+    }
+
+    private void stopScheduleCheck() {
+        scheduleCheckRunning = false;
+        handler.removeCallbacks(scheduleCheck);
+    }
+
+    private void showCounterOverlay(int count) {
+        if (windowManager == null) windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        if (windowManager == null || isAttached(blockOverlay)) return;
+
+        if (counterOverlay == null) createCounterOverlay();
+        String badgeText = count == 1 ? "1 reel today" : count + " reels today";
+        if (!TextUtils.equals(counterValue.getText(), badgeText)) counterValue.setText(badgeText);
+        String badgeDescription = "Reelio. " + count + " Reels watched today.";
+        if (!TextUtils.equals(counterOverlay.getContentDescription(), badgeDescription)) {
+            counterOverlay.setContentDescription(badgeDescription);
+        }
+        if (isAttached(counterOverlay)) return;
+
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                dp(48),
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.END;
+        params.x = dp(14);
+        params.y = dp(64);
+        try {
+            windowManager.addView(counterOverlay, params);
+        } catch (WindowManager.BadTokenException | IllegalStateException ignored) {
+            counterOverlay = null;
+            counterValue = null;
+        }
+    }
+
+    private void createCounterOverlay() {
+        LinearLayout badge = new LinearLayout(this);
+        badge.setOrientation(LinearLayout.HORIZONTAL);
+        badge.setGravity(Gravity.CENTER_VERTICAL);
+        badge.setPadding(dp(7), dp(5), dp(14), dp(5));
+        badge.setBackground(round(Color.rgb(255, 255, 255), dp(26)));
+        badge.setElevation(dp(4));
+        badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+        ImageView pet = new ImageView(this);
+        pet.setImageResource(R.drawable.reelio_pet);
+        pet.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        badge.addView(pet, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        counterValue = text("0 reels today", 13, TEXT, true);
+        LinearLayout.LayoutParams valueParams = new LinearLayout.LayoutParams(-2, -2);
+        valueParams.leftMargin = dp(6);
+        badge.addView(counterValue, valueParams);
+        counterOverlay = badge;
+    }
+
+    private void hideCounterOverlay() {
+        removeOverlay(counterOverlay);
     }
 
     private void showBlockOverlay(String reason) {
@@ -181,13 +441,13 @@ public final class ReelMonitorService extends AccessibilityService {
         if (windowManager == null) return;
 
         if (blockOverlay == null) createBlockOverlay();
-        if (blockOverlay.getParent() == null) {
+        if (!isAttached(blockOverlay)) {
             WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                            | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                     PixelFormat.TRANSLUCENT);
             params.gravity = Gravity.TOP | Gravity.START;
             try {
@@ -201,131 +461,117 @@ public final class ReelMonitorService extends AccessibilityService {
         }
 
         if ("quiet_hours".equals(reason)) {
-            blockTitle.setText("Quiet hours are on.");
-            blockMessage.setText("Reels are paused until "
+            setTextIfChanged(blockTitle, "Quiet hours");
+            setTextIfChanged(blockMessage, "Reels are paused until "
                     + PreferenceStore.formatTime(this, PreferenceStore.scheduleEnd(this))
-                    + ". Take this time back for yourself.");
+                    + ". Your count will be ready when you return.");
         } else {
-            blockTitle.setText("That’s your limit for today.");
-            blockMessage.setText("You watched " + PreferenceStore.todayCount(this)
-                    + " Reels. Come back tomorrow with a fresh counter.");
-        }
-    }
-
-    private void startScheduleCheck() {
-        if (scheduleCheckRunning) return;
-        scheduleCheckRunning = true;
-        handler.postDelayed(scheduleCheck, 500L);
-    }
-
-    private void stopScheduleCheck() {
-        scheduleCheckRunning = false;
-        handler.removeCallbacks(scheduleCheck);
-    }
-
-    private void showCounterOverlay(int count) {
-        if (windowManager == null) windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-        if (windowManager == null || (blockOverlay != null && blockOverlay.getParent() != null)) return;
-
-        if (counterOverlay == null) {
-            counterOverlay = text("TODAY  ·  " + count + " REELS", 12, ACCENT, true);
-            counterOverlay.setGravity(Gravity.CENTER);
-            counterOverlay.setPadding(dp(15), dp(8), dp(15), dp(8));
-            counterOverlay.setElevation(dp(6));
-            counterOverlay.setBackground(round(Color.rgb(18, 31, 38), dp(24)));
-            counterOverlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        } else {
-            counterOverlay.setText("TODAY  ·  " + count + " REELS");
-        }
-
-        if (counterOverlay.getParent() != null) return;
-        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                dp(38),
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT);
-        params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        params.y = dp(58);
-        try {
-            windowManager.addView(counterOverlay, params);
-        } catch (WindowManager.BadTokenException | IllegalStateException ignored) {
-            counterOverlay = null;
-        }
-    }
-
-    private void hideCounterOverlay() {
-        if (counterOverlay == null || windowManager == null || counterOverlay.getParent() == null) return;
-        try {
-            windowManager.removeView(counterOverlay);
-        } catch (IllegalArgumentException | IllegalStateException ignored) {
-            // The system can detach an accessibility window while the service is being rebound.
+            setTextIfChanged(blockTitle, "Daily limit reached");
+            setTextIfChanged(blockMessage, "That’s " + PreferenceStore.todayCount(this)
+                    + " Reels for today. Your counter resets at midnight.");
         }
     }
 
     private void createBlockOverlay() {
-        LinearLayout veil = new LinearLayout(this);
-        veil.setGravity(Gravity.CENTER);
-        veil.setPadding(dp(24), dp(24), dp(24), dp(24));
-        veil.setBackgroundColor(Color.rgb(9, 15, 21));
+        FrameLayout veil = new FrameLayout(this);
+        veil.setBackgroundColor(BG);
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setPadding(dp(24), dp(28), dp(24), dp(24));
-        card.setBackground(round(CARD, dp(24)));
+        card.setPadding(dp(22), dp(24), dp(22), dp(22));
+        card.setBackground(round(SURFACE, dp(24)));
+        card.setElevation(dp(3));
 
-        TextView icon = text("✓", 24, Color.rgb(16, 37, 31), true);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(round(ACCENT, dp(18)));
-        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(56), dp(56));
-        iconParams.bottomMargin = dp(21);
-        card.addView(icon, iconParams);
+        ImageView pet = new ImageView(this);
+        pet.setImageResource(R.drawable.reelio_pet);
+        pet.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        pet.setContentDescription("Reelio is holding back the Reels");
+        LinearLayout.LayoutParams petParams = new LinearLayout.LayoutParams(dp(100), dp(110));
+        petParams.bottomMargin = dp(7);
+        card.addView(pet, petParams);
 
-        blockTitle = text("Quiet hours are on.", 25, TEXT, true);
+        blockTitle = text("Quiet hours", 24, TEXT, true);
         blockTitle.setGravity(Gravity.CENTER);
         card.addView(blockTitle, matchWrap());
 
-        blockMessage = text("Reels are paused. Take this time back for yourself.", 15, MUTED, false);
+        blockMessage = text("Reels are paused for now.", 15, MUTED, false);
         blockMessage.setGravity(Gravity.CENTER);
-        blockMessage.setLineSpacing(dp(4), 1f);
+        blockMessage.setLineSpacing(dp(3), 1f);
         LinearLayout.LayoutParams messageParams = matchWrap();
-        messageParams.topMargin = dp(11);
+        messageParams.topMargin = dp(9);
         card.addView(blockMessage, messageParams);
 
-        Button home = new Button(this);
-        home.setText("Close Instagram");
-        home.setTextSize(15);
-        home.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        home.setAllCaps(false);
-        home.setTextColor(Color.rgb(16, 37, 31));
-        home.setBackground(round(ACCENT, dp(14)));
-        home.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_HOME));
-        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
-        buttonParams.topMargin = dp(24);
-        card.addView(home, buttonParams);
+        Button leave = new Button(this);
+        leave.setText("Leave Instagram");
+        leave.setTextSize(14);
+        leave.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        leave.setAllCaps(false);
+        leave.setTextColor(Color.WHITE);
+        leave.setBackground(round(SAGE, dp(14)));
+        leave.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_HOME));
+        LinearLayout.LayoutParams leaveParams = new LinearLayout.LayoutParams(-1, dp(48));
+        leaveParams.topMargin = dp(20);
+        card.addView(leave, leaveParams);
 
-        TextView note = text("Your settings are free and stay on this device.", 12, MUTED, false);
+        TextView note = text("Change your focus settings in Reelio.", 12, MUTED, false);
         note.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams noteParams = matchWrap();
-        noteParams.topMargin = dp(15);
+        noteParams.topMargin = dp(13);
         card.addView(note, noteParams);
 
-        veil.addView(card, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER);
+        cardParams.setMargins(dp(24), dp(24), dp(24), dp(24));
+        veil.addView(card, cardParams);
         blockOverlay = veil;
     }
 
-    private void hideBlockOverlay() {
-        if (blockOverlay == null || windowManager == null || blockOverlay.getParent() == null) return;
+    private void clearReelState() {
+        wasOnReelsScreen = false;
+        handler.removeCallbacks(finishReelExit);
+        handler.removeCallbacks(commitScroll);
+        pendingPageIndexValid = false;
+        pendingPageIndex = -1;
+        lastCommittedPageIndex = -1;
+        lastUnknownScrollCountAt = Long.MIN_VALUE;
+        latestReelSignature = "";
+        lastCountedReelSignature = "";
+        stopScheduleCheck();
+        hideBlockOverlay();
+        hideCounterOverlay();
+    }
+
+    private void resetScrollTracking() {
+        handler.removeCallbacks(commitScroll);
+        pendingPageIndexValid = false;
+        pendingPageIndex = -1;
+        lastCommittedPageIndex = -1;
+        lastUnknownScrollCountAt = SystemClock.uptimeMillis();
+        lastCountedReelSignature = latestReelSignature;
+    }
+
+    private boolean isAttached(View view) {
+        return view != null && view.getParent() != null;
+    }
+
+    private void removeOverlay(View view) {
+        if (view == null || windowManager == null || !isAttached(view)) return;
         try {
-            windowManager.removeView(blockOverlay);
+            windowManager.removeView(view);
         } catch (IllegalArgumentException | IllegalStateException ignored) {
-            // The system can detach an accessibility window while the service is being rebound.
+            // The system may detach an accessibility overlay while rebinding the service.
         }
+    }
+
+    private void hideBlockOverlay() {
+        removeOverlay(blockOverlay);
+    }
+
+    private void setTextIfChanged(TextView view, String value) {
+        if (!TextUtils.equals(view.getText(), value)) view.setText(value);
     }
 
     private TextView text(String value, int size, int color, boolean bold) {
@@ -338,10 +584,10 @@ public final class ReelMonitorService extends AccessibilityService {
     }
 
     private GradientDrawable round(int color, int radius) {
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(radius);
-        return drawable;
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(radius);
+        return shape;
     }
 
     private LinearLayout.LayoutParams matchWrap() {
@@ -355,17 +601,12 @@ public final class ReelMonitorService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
-        wasOnReelsScreen = false;
-        stopScheduleCheck();
-        hideBlockOverlay();
-        hideCounterOverlay();
+        clearReelState();
     }
 
     @Override
     public void onDestroy() {
-        stopScheduleCheck();
-        hideBlockOverlay();
-        hideCounterOverlay();
+        clearReelState();
         super.onDestroy();
     }
 }

@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">Reelio</string>
-    <string name="accessibility_service_description">Counts likely Instagram Reels scrolls and applies your quiet hours and daily limit. Screen content is processed on this device and is not collected.</string>
+    <string name="accessibility_service_description">Counts Instagram Reels as you move through the viewer and applies your quiet hours and daily limit. Screen content is processed on this device and is not collected.</string>
 </resources>
