@@ -36,6 +36,12 @@ jobs:
         with:
           gradle-version: '8.13'
 
+      - name: Cache Reelio debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: reelio-debug-signing-key-v1
+
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon
 

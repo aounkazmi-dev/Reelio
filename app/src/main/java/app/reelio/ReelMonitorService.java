@@ -3,6 +3,7 @@ package app.reelio;
 import android.accessibilityservice.AccessibilityService;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -23,6 +24,7 @@ import android.widget.TextView;
 
 import java.util.ArrayDeque;
 import java.util.Locale;
+import java.util.TreeSet;
 
 /** Counts Reel page changes and applies the local schedule and limit. */
 public final class ReelMonitorService extends AccessibilityService {
@@ -31,10 +33,10 @@ public final class ReelMonitorService extends AccessibilityService {
     private static final int TEXT = Color.rgb(37, 47, 49);
     private static final int MUTED = Color.rgb(108, 119, 117);
     private static final int SAGE = Color.rgb(76, 125, 106);
-    private static final long SCROLL_SETTLE_MS = 450L;
-    private static final long UNKNOWN_SCROLL_COOLDOWN_MS = 1800L;
-    private static final long REEL_EXIT_GRACE_MS = 1100L;
-    private static final int MAX_INDEX_JUMP = 4;
+    private static final long SCROLL_SETTLE_MS = 420L;
+    private static final long REEL_EXIT_CONFIRM_MS = 700L;
+    private static final long UNKNOWN_PAGER_SCROLL_COOLDOWN_MS = 900L;
+    private static final int MAX_SCAN_NODES = 700;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
@@ -48,7 +50,7 @@ public final class ReelMonitorService extends AccessibilityService {
     private boolean pendingPageIndexValid;
     private int pendingPageIndex = -1;
     private int lastCommittedPageIndex = -1;
-    private long lastUnknownScrollCountAt = Long.MIN_VALUE;
+    private long lastFallbackScrollCountAt = Long.MIN_VALUE;
     private String latestReelSignature = "";
     private String lastCountedReelSignature = "";
 
@@ -64,42 +66,29 @@ public final class ReelMonitorService extends AccessibilityService {
                 return;
             }
 
-            if (hadIndex) {
-                String signature = latestReelSignature;
-                if (lastCommittedPageIndex < 0) {
-                    lastCommittedPageIndex = destination;
-                    if (!signature.isEmpty() && signature.equals(lastCountedReelSignature)) return;
-                    lastCountedReelSignature = signature;
-                    recordReels(1);
-                    return;
+            ReelScreenInfo screen = currentReelScreenInfo();
+            if (!screen.isReelsViewer) {
+                if (screen.definitelyNotReels && wasOnReelsScreen) {
+                    scheduleReelExitConfirmation();
                 }
-                int difference = Math.abs(destination - lastCommittedPageIndex);
-                if (difference == 0) {
-                    if (!signature.isEmpty() && !signature.equals(lastCountedReelSignature)) {
-                        lastCountedReelSignature = signature;
-                        recordReels(1);
-                    }
-                    return;
-                }
-                lastCommittedPageIndex = destination;
-                lastCountedReelSignature = signature;
-                recordReels(Math.min(MAX_INDEX_JUMP, difference));
                 return;
             }
 
-            String signature = latestReelSignature;
-            if (!signature.isEmpty()) {
-                if (signature.equals(lastCountedReelSignature)) return;
-                lastCountedReelSignature = signature;
-                lastUnknownScrollCountAt = SystemClock.uptimeMillis();
-                recordReels(1);
-                return;
-            }
-
+            latestReelSignature = screen.identity;
+            boolean pageChanged = hadIndex
+                    && (lastCommittedPageIndex < 0 || destination != lastCommittedPageIndex);
+            boolean identityChanged = !screen.identity.isEmpty()
+                    && !lastCountedReelSignature.isEmpty()
+                    && !screen.identity.equals(lastCountedReelSignature);
+            boolean unknownPagerAdvance = !hadIndex && !identityChanged;
             long now = SystemClock.uptimeMillis();
-            if (lastUnknownScrollCountAt == Long.MIN_VALUE
-                    || now - lastUnknownScrollCountAt >= UNKNOWN_SCROLL_COOLDOWN_MS) {
-                lastUnknownScrollCountAt = now;
+            boolean fallbackReady = lastFallbackScrollCountAt == Long.MIN_VALUE
+                    || now - lastFallbackScrollCountAt >= UNKNOWN_PAGER_SCROLL_COOLDOWN_MS;
+
+            if (hadIndex) lastCommittedPageIndex = destination;
+            if (!screen.identity.isEmpty()) lastCountedReelSignature = screen.identity;
+            if (pageChanged || identityChanged || (unknownPagerAdvance && fallbackReady)) {
+                if (unknownPagerAdvance) lastFallbackScrollCountAt = now;
                 recordReels(1);
             }
         }
@@ -109,21 +98,26 @@ public final class ReelMonitorService extends AccessibilityService {
         @Override public void run() {
             if (!wasOnReelsScreen) return;
             AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root != null) {
-                CharSequence rootPackage = root.getPackageName();
-                if (rootPackage != null && getPackageName().contentEquals(rootPackage)) {
-                    root.recycle();
-                    handler.postDelayed(this, REEL_EXIT_GRACE_MS);
-                    updateOverlay();
-                    return;
-                }
-                if (isLikelyReelsScreen(root)) {
-                    handler.postDelayed(this, REEL_EXIT_GRACE_MS);
-                    updateOverlay();
-                    return;
-                }
+            if (root == null) return;
+            CharSequence rootPackage = root.getPackageName();
+            if (rootPackage == null || getPackageName().contentEquals(rootPackage)) {
+                root.recycle();
+                return;
             }
-            clearReelState();
+            if (!PreferenceStore.INSTAGRAM_PACKAGE.contentEquals(rootPackage)) {
+                root.recycle();
+                clearReelState();
+                return;
+            }
+
+            ReelScreenInfo screen = inspectReelScreen(root);
+            if (screen.isReelsViewer) {
+                latestReelSignature = screen.identity;
+                handler.removeCallbacks(this);
+                updateOverlay();
+            } else if (screen.definitelyNotReels) {
+                clearReelState();
+            }
         }
     };
 
@@ -151,13 +145,17 @@ public final class ReelMonitorService extends AccessibilityService {
         if (packageName == null) return;
 
         if (getPackageName().contentEquals(packageName)) {
-            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            String eventClass = safe(event.getClassName());
+            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && eventClass.contains("mainactivity")) {
                 clearReelState();
             }
             return;
         }
         if (!PreferenceStore.INSTAGRAM_PACKAGE.contentEquals(packageName)) {
-            clearReelState();
+            if (!isInstagramOrReelioActiveWindow() && wasOnReelsScreen) {
+                scheduleReelExitConfirmation();
+            }
             return;
         }
 
@@ -172,35 +170,47 @@ public final class ReelMonitorService extends AccessibilityService {
             return;
         }
 
+        CharSequence activePackage = root.getPackageName();
+        if (activePackage != null && getPackageName().contentEquals(activePackage)) {
+            root.recycle();
+            if (wasOnReelsScreen) updateOverlay();
+            return;
+        }
+        if (activePackage == null || !PreferenceStore.INSTAGRAM_PACKAGE.contentEquals(activePackage)) {
+            root.recycle();
+            if (wasOnReelsScreen) scheduleReelExitConfirmation();
+            return;
+        }
+
+        ReelScreenInfo screen = inspectReelScreen(root);
         boolean wasPreviouslyOnReels = wasOnReelsScreen;
-        boolean detectedReels = isLikelyReelsScreen(root);
-        if (detectedReels) {
+        if (screen.isReelsViewer) {
             handler.removeCallbacks(finishReelExit);
             wasOnReelsScreen = true;
+            latestReelSignature = screen.identity;
             if (!scheduleCheckRunning) {
                 scheduleCheckRunning = true;
                 handler.postDelayed(scheduleCheck, 500L);
             }
+        } else if (wasOnReelsScreen && screen.definitelyNotReels) {
+            scheduleReelExitConfirmation();
         } else if (wasOnReelsScreen) {
-            // Instagram briefly reports an incomplete tree while a Reel is moving. Keep the
-            // current overlay in place until the non-Reels screen remains stable.
+            // Incomplete trees during page transitions are not evidence that the viewer closed.
             handler.removeCallbacks(finishReelExit);
-            handler.postDelayed(finishReelExit, REEL_EXIT_GRACE_MS);
         }
 
         if (wasOnReelsScreen) updateOverlay();
 
-        if (!wasPreviouslyOnReels && detectedReels) {
+        if (!wasPreviouslyOnReels && screen.isReelsViewer) {
             resetScrollTracking();
-            lastCommittedPageIndex = pageIndex(event);
-            lastCountedReelSignature = latestReelSignature;
+            lastCountedReelSignature = screen.identity;
             if (!PreferenceStore.isBlockingNow(this)) recordReels(1);
             return;
         }
 
         if (wasPreviouslyOnReels && wasOnReelsScreen
                 && type == AccessibilityEvent.TYPE_VIEW_SCROLLED
-                && isVerticalReelScroll(event)
+                && isReelPagerScroll(event)
                 && !PreferenceStore.isBlockingNow(this)) {
             queueScrollAdvance(event);
         }
@@ -218,32 +228,48 @@ public final class ReelMonitorService extends AccessibilityService {
 
     private int pageIndex(AccessibilityEvent event) {
         int count = event.getItemCount();
+        int from = event.getFromIndex();
         int to = event.getToIndex();
-        if (count <= 0 || to < 0 || to >= count) return -1;
+        if (count <= 1 || from < 0 || to < 0 || from == to || to >= count) return -1;
         return to;
     }
 
-    private boolean isVerticalReelScroll(AccessibilityEvent event) {
+    private boolean isReelPagerScroll(AccessibilityEvent event) {
         if (isCommentScrollSource(event)) return false;
+        boolean verticalMovement;
         if (Build.VERSION.SDK_INT >= 28) {
             int dx = event.getScrollDeltaX();
             int dy = event.getScrollDeltaY();
-            if (dx != 0 || dy != 0) return dy != 0 && Math.abs(dy) >= Math.abs(dx);
+            if (dx != 0 || dy != 0) {
+                verticalMovement = dy != 0 && Math.abs(dy) > Math.abs(dx);
+            } else {
+                verticalMovement = event.getFromIndex() >= 0
+                        && event.getToIndex() >= 0
+                        && event.getFromIndex() != event.getToIndex();
+            }
+        } else {
+            verticalMovement = event.getFromIndex() >= 0
+                    && event.getToIndex() >= 0
+                    && event.getFromIndex() != event.getToIndex();
         }
-
-        int from = event.getFromIndex();
-        int to = event.getToIndex();
-        if (from >= 0 && to >= 0) return from != to;
-
-        String eventClass = safe(event.getClassName());
-        if (eventClass.contains("viewpager")) return true;
+        if (!verticalMovement) return false;
 
         AccessibilityNodeInfo source = event.getSource();
         if (source == null) return false;
+
         try {
             String id = safe(source.getViewIdResourceName());
             String className = safe(source.getClassName());
-            return isReelContainerId(id) || className.contains("viewpager");
+            if (id.contains("comment") || id.contains("reply")) return false;
+            if (isReelPagerId(id) || className.contains("viewpager")) return true;
+
+            Rect bounds = new Rect();
+            source.getBoundsInScreen(bounds);
+            int screenHeight = getResources().getDisplayMetrics().heightPixels;
+            int screenWidth = getResources().getDisplayMetrics().widthPixels;
+            return className.contains("recyclerview") && source.isScrollable()
+                    && bounds.height() >= screenHeight * 0.60f
+                    && bounds.width() >= screenWidth * 0.70f;
         } finally {
             source.recycle();
         }
@@ -262,48 +288,73 @@ public final class ReelMonitorService extends AccessibilityService {
         }
     }
 
-    /**
-     * Prefer Instagram's explicit viewer IDs. The label-based fallback requires several Reels
-     * controls together so the ordinary home feed is less likely to be mistaken for the player.
-     */
-    private boolean isLikelyReelsScreen(AccessibilityNodeInfo root) {
+    private ReelScreenInfo inspectReelScreen(AccessibilityNodeInfo root) {
         ArrayDeque<AccessibilityNodeInfo> pending = new ArrayDeque<>();
         pending.add(root);
-        boolean reelLabel = false;
-        boolean like = false;
-        boolean comment = false;
-        boolean share = false;
-        boolean audio = false;
+        TreeSet<String> identityParts = new TreeSet<>();
+        boolean topReelsHeader = false;
+        boolean topInstagramHeader = false;
+        boolean topOtherHeader = false;
+        boolean explicitViewerId = false;
+        boolean selectedReelsTab = false;
+        boolean selectedOtherTab = false;
+        boolean likeRail = false;
+        boolean commentRail = false;
+        boolean shareRail = false;
+        int screenWidth = getResources().getDisplayMetrics().widthPixels;
+        int screenHeight = getResources().getDisplayMetrics().heightPixels;
         int inspected = 0;
-        boolean reelId = false;
-        StringBuilder signature = new StringBuilder();
-        int signatureValues = 0;
 
-        while (!pending.isEmpty() && inspected < 420) {
+        while (!pending.isEmpty() && inspected < MAX_SCAN_NODES) {
             AccessibilityNodeInfo node = pending.removeFirst();
             inspected++;
 
             String id = safe(node.getViewIdResourceName());
             String text = safe(node.getText());
             String description = safe(node.getContentDescription());
-            String combined = id + " " + text + " " + description;
-            if (isReelContainerId(id)) reelId = true;
+            Rect bounds = new Rect();
+            node.getBoundsInScreen(bounds);
+            boolean visible = node.isVisibleToUser() && bounds.width() > 0 && bounds.height() > 0
+                    && bounds.bottom > 0 && bounds.top < screenHeight
+                    && bounds.right > 0 && bounds.left < screenWidth;
+            if (visible) {
+                boolean top = bounds.top < screenHeight * 0.22f;
+                String label = text.isEmpty() ? description : text;
+                if (top) {
+                    if (isHeaderLabel(label, "reels")) topReelsHeader = true;
+                    if (isHeaderLabel(label, "instagram")) topInstagramHeader = true;
+                    if (isNonReelHeader(label)) topOtherHeader = true;
+                }
 
-            if (combined.contains("reel by") || combined.contains("reels viewer")
-                    || combined.contains("reels feed") || combined.contains("original audio")
-                    || combined.contains("original sound")) reelLabel = true;
-            if (combined.contains("like")) like = true;
-            if (combined.contains("comment")) comment = true;
-            if (combined.contains("share") || combined.contains("send")) share = true;
-            if (combined.contains("audio") || combined.contains("sound")) audio = true;
-            String candidate = signatureText(id, text, description);
-            if (!candidate.isEmpty() && signatureValues < 8
-                    && signature.indexOf("|" + candidate + "|") < 0) {
-                signature.append('|').append(candidate).append('|');
-                signatureValues++;
+                if (isReelViewerId(id) && bounds.height() > screenHeight * 0.30f) {
+                    explicitViewerId = true;
+                }
+
+                boolean rightRail = bounds.centerX() > screenWidth * 0.72f
+                        && bounds.centerY() > screenHeight * 0.18f
+                        && bounds.centerY() < screenHeight * 0.90f;
+                if (rightRail) {
+                    likeRail |= isAction(id, text, description, "like");
+                    commentRail |= isAction(id, text, description, "comment");
+                    shareRail |= isAction(id, text, description, "share")
+                            || isAction(id, text, description, "send");
+                }
+
+                if (node.isSelected() && bounds.top > screenHeight * 0.82f) {
+                    String navigation = id + " " + text + " " + description;
+                    if (navigation.contains("reel")) selectedReelsTab = true;
+                    else if (navigation.contains("home") || navigation.contains("search")
+                            || navigation.contains("explore") || navigation.contains("profile")) {
+                        selectedOtherTab = true;
+                    }
+                }
+
+                String candidate = signatureText(id, text, description);
+                if (!candidate.isEmpty() && identityParts.size() < 3) identityParts.add(candidate);
             }
 
-            for (int i = 0; i < node.getChildCount() && inspected + pending.size() < 420; i++) {
+            for (int i = 0; i < node.getChildCount()
+                    && inspected + pending.size() < MAX_SCAN_NODES; i++) {
                 AccessibilityNodeInfo child = node.getChild(i);
                 if (child != null) pending.addLast(child);
             }
@@ -311,38 +362,102 @@ public final class ReelMonitorService extends AccessibilityService {
         }
         while (!pending.isEmpty()) pending.removeFirst().recycle();
 
-        boolean detected = reelId || (reelLabel && like && comment && share)
-                || (audio && like && comment && share && reelLabel);
-        if (detected) latestReelSignature = signature.toString();
-        return detected;
+        boolean actionRail = likeRail && commentRail && shareRail;
+        boolean detected = actionRail && (topReelsHeader || explicitViewerId);
+        boolean definitelyNotReels = !detected && !topReelsHeader
+                && (topInstagramHeader || topOtherHeader || (selectedOtherTab && !selectedReelsTab));
+        StringBuilder identity = new StringBuilder();
+        for (String part : identityParts) {
+            if (identity.length() > 0) identity.append('|');
+            identity.append(part);
+        }
+        return new ReelScreenInfo(detected, definitelyNotReels, identity.toString());
     }
 
     private String signatureText(String id, String text, String description) {
-        String[] candidates = { text, description };
-        for (String value : candidates) {
-            if (value.length() < 4 || value.length() > 120) continue;
-            if (value.matches("[0-9.,]+[km]?")) continue;
-            if (value.contains("like") || value.contains("comment") || value.contains("share")
-                    || value.contains("send") || value.contains("follow")
-                    || value.contains("pause") || value.contains("play")
-                    || value.equals("home") || value.equals("search") || value.equals("profile")) {
-                continue;
-            }
-            if (id.contains("caption") || id.contains("username") || id.contains("audio")
-                    || value.startsWith("@") || value.contains("reel by")
-                    || value.contains("original audio") || value.contains("original sound")) {
-                return id + ":" + value;
-            }
+        String value = text.isEmpty() ? description : text;
+        value = value.trim().replaceAll("\\s+", " ");
+        if (value.length() < 2 || value.length() > 100) return "";
+
+        if (id.contains("owner_name") || id.contains("creator_name")
+                || ((id.contains("reel") || id.contains("clips")) && id.contains("username"))) {
+            int space = value.indexOf(' ');
+            if (space > 0) value = value.substring(0, space);
+            return "user:" + value;
         }
         return "";
     }
 
-    private boolean isReelContainerId(String id) {
-        return id.contains("reel_viewer") || id.contains("reels_viewer")
-                || id.contains("reel_container") || id.contains("reels_container")
-                || id.contains("reel_pager") || id.contains("reels_pager")
-                || id.contains("reel_item") || id.contains("clips_viewer")
-                || id.contains("clips_container") || id.contains("reels_recycler");
+    private boolean isHeaderLabel(String value, String expected) {
+        value = value.trim();
+        return value.equals(expected) || value.startsWith(expected + " ");
+    }
+
+    private boolean isNonReelHeader(String value) {
+        value = value.trim();
+        return value.equals("home") || value.equals("explore") || value.equals("search")
+                || value.equals("profile") || value.equals("following")
+                || value.equals("messages") || value.equals("inbox");
+    }
+
+    private boolean isAction(String id, String text, String description, String action) {
+        return id.contains(action) || text.equals(action) || text.startsWith(action + " ")
+                || description.equals(action) || description.startsWith(action + " ")
+                || description.startsWith(action + "s ");
+    }
+
+    private boolean isReelViewerId(String id) {
+        return id.contains("reels_viewer") || id.contains("reel_viewer")
+                || id.contains("clips_viewer") || id.contains("reels_container");
+    }
+
+    private boolean isReelPagerId(String id) {
+        return id.contains("reel_pager") || id.contains("reels_pager")
+                || id.contains("reels_recycler") || id.contains("reel_viewer_pager")
+                || id.contains("reels_viewer_pager");
+    }
+
+    private void scheduleReelExitConfirmation() {
+        handler.removeCallbacks(finishReelExit);
+        handler.postDelayed(finishReelExit, REEL_EXIT_CONFIRM_MS);
+    }
+
+    private ReelScreenInfo currentReelScreenInfo() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return new ReelScreenInfo();
+        CharSequence packageName = root.getPackageName();
+        if (packageName == null || !PreferenceStore.INSTAGRAM_PACKAGE.contentEquals(packageName)) {
+            root.recycle();
+            return new ReelScreenInfo();
+        }
+        return inspectReelScreen(root);
+    }
+
+    private boolean isInstagramOrReelioActiveWindow() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return wasOnReelsScreen;
+        CharSequence packageName = root.getPackageName();
+        boolean active = packageName != null
+                && (PreferenceStore.INSTAGRAM_PACKAGE.contentEquals(packageName)
+                || getPackageName().contentEquals(packageName));
+        root.recycle();
+        return active;
+    }
+
+    private static final class ReelScreenInfo {
+        final boolean isReelsViewer;
+        final boolean definitelyNotReels;
+        final String identity;
+
+        ReelScreenInfo() {
+            this(false, false, "");
+        }
+
+        ReelScreenInfo(boolean isReelsViewer, boolean definitelyNotReels, String identity) {
+            this.isReelsViewer = isReelsViewer;
+            this.definitelyNotReels = definitelyNotReels;
+            this.identity = identity;
+        }
     }
 
     private String safe(CharSequence value) {
@@ -536,7 +651,7 @@ public final class ReelMonitorService extends AccessibilityService {
         pendingPageIndexValid = false;
         pendingPageIndex = -1;
         lastCommittedPageIndex = -1;
-        lastUnknownScrollCountAt = Long.MIN_VALUE;
+        lastFallbackScrollCountAt = Long.MIN_VALUE;
         latestReelSignature = "";
         lastCountedReelSignature = "";
         stopScheduleCheck();
@@ -549,8 +664,8 @@ public final class ReelMonitorService extends AccessibilityService {
         pendingPageIndexValid = false;
         pendingPageIndex = -1;
         lastCommittedPageIndex = -1;
-        lastUnknownScrollCountAt = SystemClock.uptimeMillis();
-        lastCountedReelSignature = latestReelSignature;
+        lastFallbackScrollCountAt = Long.MIN_VALUE;
+        lastCountedReelSignature = "";
     }
 
     private boolean isAttached(View view) {
