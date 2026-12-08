@@ -22,7 +22,9 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TreeSet;
 
 /** Counts Reel page changes and applies the local schedule and limit. */
@@ -48,6 +50,8 @@ public final class ReelMonitorService extends AccessibilityService {
     private View blockOverlay;
     private boolean wasOnReelsScreen;
     private boolean scheduleCheckRunning;
+    private boolean pendingIdentityChange;
+    private boolean commitScrollScheduled;
     private boolean pendingPageIndexValid;
     private int pendingPageIndex = -1;
     private int lastCommittedPageIndex = -1;
@@ -58,6 +62,7 @@ public final class ReelMonitorService extends AccessibilityService {
 
     private final Runnable commitScroll = new Runnable() {
         @Override public void run() {
+            commitScrollScheduled = false;
             boolean hadIndex = pendingPageIndexValid;
             int destination = pendingPageIndex;
             pendingPageIndexValid = false;
@@ -80,9 +85,8 @@ public final class ReelMonitorService extends AccessibilityService {
             boolean pageChanged = hadIndex && lastCommittedPageIndex >= 0
                     && destination != lastCommittedPageIndex;
             int pageIndexAdvance = pageChanged ? Math.abs(destination - lastCommittedPageIndex) : 1;
-            boolean identityChanged = !screen.identity.isEmpty()
-                    && !lastCountedReelSignature.isEmpty()
-                    && !screen.identity.equals(lastCountedReelSignature);
+            boolean identityChanged = pendingIdentityChange
+                    || stableIdentityChanged(lastCountedReelSignature, screen.identity);
             long screenHeight = getResources().getDisplayMetrics().heightPixels;
             long travelled = Math.abs(pendingPagerTravel);
             // A changed Reel fingerprint is direct evidence that the pager settled on another
@@ -95,6 +99,7 @@ public final class ReelMonitorService extends AccessibilityService {
             // Do not let several short, separate gestures add up into one Reel.
             pendingPagerTravel = 0;
             lastPagerScrollY = -1;
+            pendingIdentityChange = false;
             if (confirmedPageChange || fullPageAdvance) {
                 if (!screen.identity.isEmpty()) lastCountedReelSignature = screen.identity;
                 int distanceAdvance = travelled >= screenHeight * FULL_PAGE_DISTANCE_RATIO
@@ -199,7 +204,16 @@ public final class ReelMonitorService extends AccessibilityService {
         if (screen.isReelsViewer) {
             handler.removeCallbacks(finishReelExit);
             wasOnReelsScreen = true;
+            boolean identityChanged = wasPreviouslyOnReels
+                    && stableIdentityChanged(latestReelSignature, screen.identity);
             latestReelSignature = screen.identity;
+            if (identityChanged && !PreferenceStore.isBlockingNow(this)) {
+                pendingIdentityChange = true;
+                if (!commitScrollScheduled) {
+                    commitScrollScheduled = true;
+                    handler.postDelayed(commitScroll, SCROLL_SETTLE_MS);
+                }
+            }
             if (!scheduleCheckRunning) {
                 scheduleCheckRunning = true;
                 handler.postDelayed(scheduleCheck, 500L);
@@ -222,9 +236,16 @@ public final class ReelMonitorService extends AccessibilityService {
 
         if (wasPreviouslyOnReels && wasOnReelsScreen
                 && type == AccessibilityEvent.TYPE_VIEW_SCROLLED
-                && isReelPagerScroll(event)
+                && !isCommentScrollSource(event)
                 && !PreferenceStore.isBlockingNow(this)) {
-            queueScrollAdvance(event);
+            if (isReelPagerScroll(event)) {
+                queueScrollAdvance(event);
+            } else if (!commitScrollScheduled) {
+                // Instagram sometimes reports a Reel change without exposing the pager as the
+                // event source. Its stable creator/caption/audio labels are checked at settle.
+                commitScrollScheduled = true;
+                handler.postDelayed(commitScroll, SCROLL_SETTLE_MS);
+            }
         }
     }
 
@@ -242,6 +263,7 @@ public final class ReelMonitorService extends AccessibilityService {
         pendingPagerTravel += deltaY;
 
         handler.removeCallbacks(commitScroll);
+        commitScrollScheduled = false;
         handler.postDelayed(commitScroll, SCROLL_SETTLE_MS);
     }
 
@@ -364,7 +386,12 @@ public final class ReelMonitorService extends AccessibilityService {
                 }
 
                 String candidate = signatureText(id, text, description);
-                if (!candidate.isEmpty() && identityParts.size() < 8) identityParts.add(candidate);
+                if (candidate.isEmpty() && bounds.centerY() >= screenHeight * 0.80f
+                        && bounds.centerY() < screenHeight * 0.96f
+                        && bounds.centerX() < screenWidth * 0.82f) {
+                    candidate = lowerOverlayIdentity(id, label, bounds, screenHeight);
+                }
+                if (!candidate.isEmpty() && identityParts.size() < 12) identityParts.add(candidate);
             }
 
             for (int i = 0; i < node.getChildCount()
@@ -390,25 +417,58 @@ public final class ReelMonitorService extends AccessibilityService {
 
     private String signatureText(String id, String text, String description) {
         String value = text.isEmpty() ? description : text;
-        value = value.trim().replaceAll("\\s+", " ");
+        value = value.trim().replaceAll("\\s+", " ").replace('|', ' ');
         if (value.length() < 2 || value.length() > 180) return "";
 
         if (id.contains("owner_name") || id.contains("creator_name")
                 || ((id.contains("reel") || id.contains("clips")) && id.contains("username"))) {
             int space = value.indexOf(' ');
             if (space > 0) value = value.substring(0, space);
-            return "user:" + value;
+            return "user=" + value;
         }
         if (id.contains("caption") || id.contains("audio") || id.contains("music")
                 || id.contains("song")) {
             String kind = id.contains("caption") ? "caption" : "audio";
-            return kind + ":" + value;
-        }
-        if (id.contains("like_count") || id.contains("comment_count")
-                || id.contains("play_count") || id.contains("view_count")) {
-            return "metric:" + id + ":" + value;
+            if (value.length() > 80) value = value.substring(0, 80);
+            return kind + "=" + value;
         }
         return "";
+    }
+
+    private String lowerOverlayIdentity(String id, String label, Rect bounds, int screenHeight) {
+        String value = label.trim().replaceAll("\\s+", " ").replace('|', ' ');
+        if (value.length() < 3 || value.length() > 120
+                || id.contains("comment") || id.contains("reply")) return "";
+        if (value.equals("follow") || value.equals("reels") || value.equals("friends")
+                || value.equals("see translation") || value.equals("add comment")
+                || value.equals("comment") || value.equals("reply")) return "";
+        if (value.matches("[0-9., kmb]+")) return "";
+        if (value.length() > 80) value = value.substring(0, 80);
+        String key = id.isEmpty()
+                ? "lower_text_" + Math.round(10f * bounds.centerY() / screenHeight)
+                : "node_" + id;
+        return key + "=" + value;
+    }
+
+    private boolean stableIdentityChanged(String previous, String current) {
+        if (previous == null || previous.isEmpty() || current == null || current.isEmpty()) return false;
+        Map<String, String> before = new HashMap<>();
+        Map<String, String> after = new HashMap<>();
+        addIdentityParts(previous, before);
+        addIdentityParts(current, after);
+        for (Map.Entry<String, String> entry : after.entrySet()) {
+            String oldValue = before.get(entry.getKey());
+            if (oldValue != null && !oldValue.equals(entry.getValue())) return true;
+        }
+        return false;
+    }
+
+    private void addIdentityParts(String identity, Map<String, String> values) {
+        for (String part : identity.split("\\|")) {
+            int separator = part.indexOf('=');
+            if (separator <= 0 || separator == part.length() - 1) continue;
+            values.put(part.substring(0, separator), part.substring(separator + 1));
+        }
     }
 
     private boolean isHeaderLabel(String value, String expected) {
@@ -669,8 +729,10 @@ public final class ReelMonitorService extends AccessibilityService {
 
     private void clearReelState() {
         wasOnReelsScreen = false;
+        pendingIdentityChange = false;
         handler.removeCallbacks(finishReelExit);
         handler.removeCallbacks(commitScroll);
+        commitScrollScheduled = false;
         pendingPageIndexValid = false;
         pendingPageIndex = -1;
         lastCommittedPageIndex = -1;
@@ -685,6 +747,8 @@ public final class ReelMonitorService extends AccessibilityService {
 
     private void resetScrollTracking() {
         handler.removeCallbacks(commitScroll);
+        commitScrollScheduled = false;
+        pendingIdentityChange = false;
         pendingPageIndexValid = false;
         pendingPageIndex = -1;
         lastCommittedPageIndex = -1;
