@@ -36,6 +36,7 @@ public final class ReelMonitorService extends AccessibilityService {
     private static final long REEL_EXIT_CONFIRM_MS = 700L;
     private static final float PAGE_ADVANCE_DISTANCE_RATIO = 0.20f;
     private static final float FULL_PAGE_DISTANCE_RATIO = 0.45f;
+    private static final int MAX_REELS_PER_SCROLL = 5;
     private static final int MAX_SCAN_NODES = 700;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -78,6 +79,7 @@ public final class ReelMonitorService extends AccessibilityService {
             latestReelSignature = screen.identity;
             boolean pageChanged = hadIndex && lastCommittedPageIndex >= 0
                     && destination != lastCommittedPageIndex;
+            int pageIndexAdvance = pageChanged ? Math.abs(destination - lastCommittedPageIndex) : 1;
             boolean identityChanged = !screen.identity.isEmpty()
                     && !lastCountedReelSignature.isEmpty()
                     && !screen.identity.equals(lastCountedReelSignature);
@@ -95,7 +97,11 @@ public final class ReelMonitorService extends AccessibilityService {
             lastPagerScrollY = -1;
             if (confirmedPageChange || fullPageAdvance) {
                 if (!screen.identity.isEmpty()) lastCountedReelSignature = screen.identity;
-                recordReels(1);
+                int distanceAdvance = travelled >= screenHeight * FULL_PAGE_DISTANCE_RATIO
+                        ? Math.max(1, Math.round((float) travelled / screenHeight)) : 1;
+                int reelsAdvanced = Math.min(MAX_REELS_PER_SCROLL,
+                        Math.max(pageIndexAdvance, distanceAdvance));
+                recordReels(reelsAdvanced);
             }
         }
     };
