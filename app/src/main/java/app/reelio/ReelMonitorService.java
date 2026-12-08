@@ -34,8 +34,8 @@ public final class ReelMonitorService extends AccessibilityService {
     private static final int SAGE = Color.rgb(76, 125, 106);
     private static final long SCROLL_SETTLE_MS = 500L;
     private static final long REEL_EXIT_CONFIRM_MS = 700L;
-    private static final float PAGE_ADVANCE_DISTANCE_RATIO = 0.70f;
-    private static final float FULL_PAGE_DISTANCE_RATIO = 0.85f;
+    private static final float PAGE_ADVANCE_DISTANCE_RATIO = 0.20f;
+    private static final float FULL_PAGE_DISTANCE_RATIO = 0.45f;
     private static final int MAX_SCAN_NODES = 700;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -76,23 +76,25 @@ public final class ReelMonitorService extends AccessibilityService {
             }
 
             latestReelSignature = screen.identity;
-            boolean pageChanged = hadIndex
-                    && (lastCommittedPageIndex < 0 || destination != lastCommittedPageIndex);
+            boolean pageChanged = hadIndex && lastCommittedPageIndex >= 0
+                    && destination != lastCommittedPageIndex;
             boolean identityChanged = !screen.identity.isEmpty()
                     && !lastCountedReelSignature.isEmpty()
                     && !screen.identity.equals(lastCountedReelSignature);
             long screenHeight = getResources().getDisplayMetrics().heightPixels;
             long travelled = Math.abs(pendingPagerTravel);
-            // RecyclerView item indexes can change during a partial drag; require page-sized travel.
-            boolean confirmedPageChange = travelled >= screenHeight * PAGE_ADVANCE_DISTANCE_RATIO
-                    && (pageChanged || identityChanged);
+            // A changed Reel fingerprint is direct evidence that the pager settled on another
+            // Reel. Use a smaller travel guard for indexes, which can move during a partial drag.
+            boolean confirmedPageChange = identityChanged
+                    || (travelled >= screenHeight * PAGE_ADVANCE_DISTANCE_RATIO && pageChanged);
             boolean fullPageAdvance = travelled >= screenHeight * FULL_PAGE_DISTANCE_RATIO;
 
+            if (hadIndex) lastCommittedPageIndex = destination;
+            // Do not let several short, separate gestures add up into one Reel.
+            pendingPagerTravel = 0;
+            lastPagerScrollY = -1;
             if (confirmedPageChange || fullPageAdvance) {
-                if (hadIndex) lastCommittedPageIndex = destination;
                 if (!screen.identity.isEmpty()) lastCountedReelSignature = screen.identity;
-                pendingPagerTravel = 0;
-                lastPagerScrollY = -1;
                 recordReels(1);
             }
         }
@@ -247,24 +249,6 @@ public final class ReelMonitorService extends AccessibilityService {
 
     private boolean isReelPagerScroll(AccessibilityEvent event) {
         if (isCommentScrollSource(event)) return false;
-        boolean verticalMovement;
-        if (Build.VERSION.SDK_INT >= 28) {
-            int dx = event.getScrollDeltaX();
-            int dy = event.getScrollDeltaY();
-            if (dx != 0 || dy != 0) {
-                verticalMovement = dy != 0 && Math.abs(dy) > Math.abs(dx);
-            } else {
-                verticalMovement = event.getFromIndex() >= 0
-                        && event.getToIndex() >= 0
-                        && event.getFromIndex() != event.getToIndex();
-            }
-        } else {
-            verticalMovement = event.getFromIndex() >= 0
-                    && event.getToIndex() >= 0
-                    && event.getFromIndex() != event.getToIndex();
-        }
-        if (!verticalMovement) return false;
-
         AccessibilityNodeInfo source = event.getSource();
         if (source == null) return false;
 
@@ -272,15 +256,28 @@ public final class ReelMonitorService extends AccessibilityService {
             String id = safe(source.getViewIdResourceName());
             String className = safe(source.getClassName());
             if (id.contains("comment") || id.contains("reply")) return false;
-            if (isReelPagerId(id) || className.contains("viewpager")) return true;
 
             Rect bounds = new Rect();
             source.getBoundsInScreen(bounds);
             int screenHeight = getResources().getDisplayMetrics().heightPixels;
             int screenWidth = getResources().getDisplayMetrics().widthPixels;
-            return className.contains("recyclerview") && source.isScrollable()
-                    && bounds.height() >= screenHeight * 0.60f
-                    && bounds.width() >= screenWidth * 0.70f;
+            boolean knownPager = isReelPagerId(id);
+            boolean viewPager = className.contains("viewpager");
+            boolean largeScrollable = source.isScrollable()
+                    && bounds.height() >= screenHeight * 0.50f
+                    && bounds.width() >= screenWidth * 0.65f;
+            int dx = Build.VERSION.SDK_INT >= 28 ? event.getScrollDeltaX() : 0;
+            int dy = Build.VERSION.SDK_INT >= 28 ? event.getScrollDeltaY() : 0;
+            boolean changedIndices = event.getFromIndex() >= 0 && event.getToIndex() >= 0
+                    && event.getFromIndex() != event.getToIndex();
+            boolean verticalDelta = dy != 0 && Math.abs(dy) >= Math.abs(dx);
+            boolean verticalPositionChanged = event.getScrollY() != lastPagerScrollY;
+
+            // Instagram has used more than one pager implementation. Its view ID is the
+            // strongest signal; otherwise accept only a large, scrollable source moving vertically.
+            if (knownPager) return true;
+            if (viewPager) return verticalDelta || changedIndices;
+            return largeScrollable && (verticalDelta || changedIndices || verticalPositionChanged);
         } finally {
             source.recycle();
         }
@@ -361,7 +358,7 @@ public final class ReelMonitorService extends AccessibilityService {
                 }
 
                 String candidate = signatureText(id, text, description);
-                if (!candidate.isEmpty() && identityParts.size() < 3) identityParts.add(candidate);
+                if (!candidate.isEmpty() && identityParts.size() < 8) identityParts.add(candidate);
             }
 
             for (int i = 0; i < node.getChildCount()
@@ -388,13 +385,22 @@ public final class ReelMonitorService extends AccessibilityService {
     private String signatureText(String id, String text, String description) {
         String value = text.isEmpty() ? description : text;
         value = value.trim().replaceAll("\\s+", " ");
-        if (value.length() < 2 || value.length() > 100) return "";
+        if (value.length() < 2 || value.length() > 180) return "";
 
         if (id.contains("owner_name") || id.contains("creator_name")
                 || ((id.contains("reel") || id.contains("clips")) && id.contains("username"))) {
             int space = value.indexOf(' ');
             if (space > 0) value = value.substring(0, space);
             return "user:" + value;
+        }
+        if (id.contains("caption") || id.contains("audio") || id.contains("music")
+                || id.contains("song")) {
+            String kind = id.contains("caption") ? "caption" : "audio";
+            return kind + ":" + value;
+        }
+        if (id.contains("like_count") || id.contains("comment_count")
+                || id.contains("play_count") || id.contains("view_count")) {
+            return "metric:" + id + ":" + value;
         }
         return "";
     }
